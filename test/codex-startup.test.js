@@ -23,12 +23,20 @@ const complete = (turnId = "turn", status = "completed") => ({
 });
 const tool = (id = 1, turnId = "turn", steps = [step]) => ({
   id,
-  ...notification("item/tool/call", { tool: "desktop", arguments: { steps } }, turnId),
+  ...notification(
+    "item/tool/call",
+    { tool: "desktop", arguments: { steps } },
+    turnId,
+  ),
 });
 const accepted = (id = "turn") => ({ turn: { id } });
 
 function client(onStart) {
-  const actions = [], answers = [], errors = [], statuses = [], requests = [];
+  const actions = [],
+    answers = [],
+    errors = [],
+    statuses = [],
+    requests = [];
   const entered = deferred();
   class Transport {
     messages = [];
@@ -38,7 +46,9 @@ function client(onStart) {
     request(method, params) {
       requests.push({ method, params });
       if (method === "model/list")
-        return Promise.resolve({ data: [{ model: "mock", inputModalities: ["image"] }] });
+        return Promise.resolve({
+          data: [{ model: "mock", inputModalities: ["image"] }],
+        });
       if (method === "thread/start")
         return Promise.resolve({ thread: { id: "thread" } });
       if (method === "turn/start") {
@@ -60,7 +70,10 @@ function client(onStart) {
       status: (s) => statuses.push(s),
       preferences: "",
       frame: async () => "sample-frame",
-      act: async (steps) => { actions.push(steps); return "Executed"; },
+      act: async (steps) => {
+        actions.push(steps);
+        return "Executed";
+      },
       done: (s) => answers.push(s),
       error: (e) => errors.push(e),
     },
@@ -174,7 +187,11 @@ test("Stop before acknowledgement discards queued events and aborts late turn", 
   assert.deepEqual(h.bot.server.messages, [
     { id: 1, result: { success: false, contentItems: [] } },
   ]);
-  assert.ok(h.requests.some((r) => r.method === "turn/interrupt" && r.params.turnId === "turn"));
+  assert.ok(
+    h.requests.some(
+      (r) => r.method === "turn/interrupt" && r.params.turnId === "turn",
+    ),
+  );
   h.bot.close();
 });
 
@@ -252,24 +269,62 @@ test("early invalid batch is rejected before any action", async () => {
   h.bot.close();
 });
 
-test("early overlapping tool calls still fail closed", async () => {
-  const running = deferred();
+test("early overlapping tool calls fail before any action", async () => {
   const h = client((server) => {
     server.onEvent(tool(1));
     server.onEvent(tool(2));
     return Promise.resolve(accepted());
   });
-  h.bot.act = async (steps) => {
-    h.actions.push(steps);
-    await running.promise;
-  };
+  await assert.rejects(h.bot.ask("sample"), /Duplicate or overlapping/);
+  assert.deepEqual(h.actions, []);
+  assert.deepEqual(h.answers, []);
+  assert.deepEqual(h.bot.server.messages, [
+    { id: 1, result: { success: false, contentItems: [] } },
+    { id: 2, result: { success: false, contentItems: [] } },
+  ]);
+  h.bot.close();
+});
+
+test("early terminal event alongside a tool call prevents dispatch", async () => {
+  for (const events of [[tool(), complete()], [complete(), tool()]]) {
+    const h = client((server) => {
+      for (const event of events) server.onEvent(event);
+      return Promise.resolve(accepted());
+    });
+    await assert.rejects(h.bot.ask("sample"), /ended the turn during an action/);
+    assert.deepEqual(h.actions, []);
+    assert.deepEqual(h.answers, []);
+    assert.deepEqual(h.bot.server.messages, [
+      { id: 1, result: { success: false, contentItems: [] } },
+    ]);
+    h.bot.close();
+  }
+});
+
+test("overflow in the same chunk as acknowledgement cannot dispatch queued input", async () => {
+  const h = client((server) => new Promise((resolve) => {
+    resolve(accepted());
+    server.onEvent(tool());
+    for (let i = 0; i < 256; i++) server.onEvent(delta("x"));
+  }));
   await h.bot.ask("sample");
   await drain();
-  assert.deepEqual(h.actions, [[step]]);
-  assert.match(h.errors[0], /Duplicate or overlapping/);
-  running.resolve();
-  await drain();
-  assert.deepEqual(h.bot.server.messages, []);
+  assert.deepEqual(h.actions, []);
+  assert.deepEqual(h.answers, []);
+  assert.match(h.errors[0], /Too many events/);
+  assert.equal(h.bot.closed, true);
+});
+
+test("malformed start acknowledgement discards pending tool requests", async () => {
+  const h = client((server) => {
+    server.onEvent(tool());
+    return Promise.resolve({ turn: {} });
+  });
+  await assert.rejects(h.bot.ask("sample"), /Invalid ChatGPT turn response/);
+  assert.deepEqual(h.actions, []);
+  assert.deepEqual(h.bot.server.messages, [
+    { id: 1, result: { success: false, contentItems: [] } },
+  ]);
   h.bot.close();
 });
 
@@ -315,14 +370,19 @@ test("startup buffer overflow fails closed without running any queued input", as
 
 test("a second start cannot ambiguously claim events of an unresolved start", async () => {
   const response = deferred();
-  const h = client(() => response.promise);
+  let starts = 0;
+  const h = client(() =>
+    ++starts === 1 ? response.promise : Promise.resolve(accepted("unexpected")),
+  );
   const first = h.bot.ask("first");
   await h.entered.promise;
   h.bot.interrupt();
-  const second = h.bot.ask("second");
-  await assert.rejects(second, /Another ChatGPT turn is starting/);
-  response.resolve(accepted());
-  await first;
+  try {
+    await assert.rejects(h.bot.ask("second"), /Another ChatGPT turn is starting/);
+  } finally {
+    response.resolve(accepted());
+    await first;
+  }
   assert.equal(h.requests.filter((r) => r.method === "turn/start").length, 1);
   assert.deepEqual(h.actions, []);
   h.bot.close();
