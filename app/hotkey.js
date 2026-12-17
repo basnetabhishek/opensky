@@ -15,7 +15,7 @@ function parse(value, platform = process.platform) {
   )
     return null;
   // Shift alone would catch ordinary typing. Windows keeps its own key.
-  if (keys.every((k) => k === "Shift") && !key.startsWith("F")) return null;
+  if (keys.every((k) => k === "Shift") && !/^F\d+$/.test(key)) return null;
   if (keys.includes(platform === "darwin" ? "Super" : "Command")) return null;
   if (platform === "win32" && keys.includes("Super")) return null;
   return { keys, key };
