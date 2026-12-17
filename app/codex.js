@@ -345,6 +345,18 @@ class Subscription {
         this.abort(turn.id);
         return;
       }
+      if (typeof turn?.id !== "string" || !turn.id)
+        throw Error("Invalid ChatGPT turn response.");
+      const matching = starting.events.filter(
+        ({ params }) => (params.turnId || params.turn?.id) === turn.id,
+      );
+      const calls = matching.filter((e) => e.method === "item/tool/call");
+      // A buffered tool has not received its result yet. Another call or
+      // a terminal event in the same buffer is not a valid action sequence.
+      if (calls.length > 1)
+        throw Error("Paused · Duplicate or overlapping tool request.");
+      if (calls.length && matching.some((e) => e.method === "turn/completed"))
+        throw Error("ChatGPT ended the turn during an action.");
       this.current = {
         id: turn.id,
         reply: "",
@@ -387,8 +399,10 @@ class Subscription {
         ))
     ) {
       // Bound memory and fail closed if a server floods the pending start.
-      if (starting.events.length >= 256)
-        throw Error("Paused · Too many events while starting ChatGPT.");
+      if (starting.events.length >= 256) {
+        this.fail("Paused · Too many events while starting ChatGPT.");
+        return;
+      }
       starting.events.push(event);
       return;
     }
