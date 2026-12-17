@@ -328,26 +328,70 @@ class Subscription {
         ? { type: "audio", url: audio }
         : { type: "text", text, text_elements: [] },
     ];
-    const { turn } = await this.server.request("turn/start", {
-      threadId: this.threadId,
-      input,
-      effort: "low",
-      ...(this.tier ? { serviceTierForTurn: this.tier } : {}),
-    });
-    if (g !== this.generation || this.closed) {
-      this.abort(turn.id);
+    // The server can emit notifications before this promise resumes, even
+    // when the response itself was first in the same stdout chunk. Keep a
+    // single pending start and bind its events only to the returned turn.
+    if (this.starting)
+      throw Error("Paused · Another ChatGPT turn is starting. Ask again.");
+    const starting = (this.starting = { generation: g, events: [] });
+    try {
+      const { turn } = await this.server.request("turn/start", {
+        threadId: this.threadId,
+        input,
+        effort: "low",
+        ...(this.tier ? { serviceTierForTurn: this.tier } : {}),
+      });
+      if (g !== this.generation || this.closed) {
+        this.abort(turn.id);
+        return;
+      }
+      this.current = {
+        id: turn.id,
+        reply: "",
+        rounds: 0,
+        lastFrame: frameHash(url),
+        frameChanged: false,
+      };
+      // Release before replay so normal turn-id and overlapping-tool
+      // checks apply. Do not await between events: overlap must still fail.
+      this.starting = null;
+      for (const event of starting.events) this.server.onEvent(event);
+    } finally {
+      if (this.starting === starting) {
+        this.discardStarting();
+        this.starting = null;
+      }
+    }
+  }
+  discardStarting() {
+    const events = this.starting?.events.splice(0) ?? [];
+    if (!this.closed)
+      for (const { id } of events)
+        if (id != null)
+          this.server.send({ id, result: { success: false, contentItems: [] } });
+  }
+  async receive(event) {
+    const { id, method, params: p } = event;
+    const active = this.current;
+    const turnId = p?.turnId || p?.turn?.id;
+    const starting = this.starting;
+    if (
+      !this.closed &&
+      starting?.generation === this.generation &&
+      p?.threadId === this.threadId &&
+      typeof turnId === "string" &&
+      turnId !== active?.id &&
+      (id != null ||
+        ["item/agentMessage/delta", "item/completed", "turn/completed"].includes(
+          method,
+        ))
+    ) {
+      // Bound memory and fail closed if a server floods the pending start.
+      if (starting.events.length >= 256)
+        throw Error("Paused · Too many events while starting ChatGPT.");
+      starting.events.push(event);
       return;
     }
-    this.current = {
-      id: turn.id,
-      reply: "",
-      rounds: 0,
-      lastFrame: frameHash(url),
-      frameChanged: false,
-    };
-  }
-  async receive({ id, method, params: p }) {
-    const active = this.current;
     if (
       !active ||
       p?.threadId !== this.threadId ||
@@ -457,6 +501,7 @@ class Subscription {
   }
   interrupt() {
     this.generation++;
+    this.discardStarting();
     this.voiceTurn?.abort();
     this.voiceTurn = null;
     this.speech.reset();
@@ -467,6 +512,7 @@ class Subscription {
   close() {
     this.closed = true;
     this.generation++;
+    this.discardStarting();
     this.voiceTurn?.abort();
     this.voiceTurn = null;
     this.speech.reset();
