@@ -3,6 +3,7 @@ const assert = require("node:assert/strict");
 const childProcess = require("node:child_process");
 const { EventEmitter } = require("node:events");
 const { PassThrough } = require("node:stream");
+const { createInterface } = require("node:readline");
 const { setImmediate: tick } = require("node:timers/promises");
 const fs = require("node:fs");
 const os = require("node:os");
@@ -180,3 +181,82 @@ test("closed Subscription ignores late ask and audio calls", async () => {
   assert.equal(frames, 0);
   assert.deepEqual(statuses, []);
 });
+
+for (const order of ["response first", "notifications first"]) {
+  test("Codex stdout in one chunk: " + order, async (t) => {
+    const { server, child } = withFakeCodex(t);
+    const { Subscription } = require("../app/codex");
+    const answers = [];
+    const errors = [];
+    let acknowledge;
+    const started = new Promise((resolve) => (acknowledge = resolve));
+    const emit = (...messages) =>
+      child.stdout.write(
+        messages.map((message) => JSON.stringify(message) + "\n").join(""),
+      );
+    const replies = {
+      initialize: {},
+      "account/read": { account: { type: "chatgpt" } },
+      "model/list": {
+        data: [{ model: "mock", inputModalities: ["image"] }],
+      },
+      "thread/start": { thread: { id: "thread" } },
+    };
+    createInterface({ input: child.stdin }).on("line", (line) => {
+      const msg = JSON.parse(line);
+      if (msg.method === "turn/start") acknowledge(msg.id);
+      else if (msg.id != null && Object.hasOwn(replies, msg.method))
+        emit({ id: msg.id, result: replies[msg.method] });
+    });
+    const bot = new Subscription(
+      null,
+      {
+        arm() {},
+        cancel() {},
+        status() {},
+        preferences: "",
+        frame: async () => "sample-frame",
+        act: assert.fail,
+        done: (text) => answers.push(text),
+        error: (message) => errors.push(message),
+      },
+      class {
+        constructor() {
+          return server;
+        }
+      },
+    );
+    t.after(() => {
+      bot.close();
+      child.stdout.end();
+    });
+
+    const work = bot.ask("Describe the sample");
+    const id = await started;
+    const response = { id, result: { turn: { id: "turn" } } };
+    const events = [
+      {
+        method: "item/agentMessage/delta",
+        params: { threadId: "thread", turnId: "turn", delta: "Ready" },
+      },
+      {
+        method: "turn/completed",
+        params: {
+          threadId: "thread",
+          turn: { id: "turn", status: "completed" },
+        },
+      },
+    ];
+    // Use one real PassThrough write, not separate awaited notifications.
+    emit(
+      ...(order === "response first"
+        ? [response, ...events]
+        : [...events, response]),
+    );
+    await work;
+    await tick();
+    assert.deepEqual(answers, ["Ready"]);
+    assert.deepEqual(errors, []);
+    assert.equal(bot.current, null);
+  });
+}
